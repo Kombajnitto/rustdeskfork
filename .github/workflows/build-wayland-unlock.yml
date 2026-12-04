@@ -208,10 +208,14 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
           components: "rustfmt"
 
-      - name: Set Swap Space
-        uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0
-        with:
-          swap-size-gb: 6
+      - name: Enable 4GB Swap Space
+        run: |
+          if [ "$(swapon --show | wc -l)" -eq 0 ]; then
+            sudo fallocate -l 4G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
 
       - name: Build rustdesk Android native lib
         env:
@@ -227,6 +231,7 @@ jobs:
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
           rm -rf target/aarch64-linux-android/release/deps target/aarch64-linux-android/release/build target/release ~/.cargo/registry ~/.cargo/git
+          if [ -f /swapfile ]; then sudo swapoff /swapfile && sudo rm -f /swapfile; fi
           df -h
 
       - name: Build Android APK
