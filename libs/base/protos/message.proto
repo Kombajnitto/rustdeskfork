@@ -829,6 +829,19 @@ message MessageQuery {
   int32 switch_display = 1;
 }
 
+message UnlockScreenRequest {
+  string username = 1;
+}
+
+message UnlockScreenResponse {
+  string password = 1;
+}
+
+message UnlockScreenResult {
+  bool success = 1;
+  string error_message = 2;
+}
+
 message Misc {
   oneof union {
     ChatMessage chat_message = 4;
@@ -872,6 +885,9 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    UnlockScreenRequest unlock_screen_request = 40;
+    UnlockScreenResponse unlock_screen_response = 41;
+    UnlockScreenResult unlock_screen_result = 42;
   }
 }
 

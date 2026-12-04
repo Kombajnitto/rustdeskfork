@@ -2475,6 +2475,119 @@ void showWindowsSessionsDialog(
   });
 }
 
+void showUnlockScreenDialog(
+  SessionID sessionId,
+  OverlayDialogManager dialogManager,
+  String username, {
+  required RxBool isUnlocking,
+  required RxString errorMessage,
+}) {
+  final controller = TextEditingController();
+  final focusNode = FocusNode();
+
+  dialogManager.dismissAll();
+  dialogManager.show(
+    tag: '$sessionId-unlock-screen',
+    (setState, close, context) {
+      void cancel() {
+        controller.clear();
+        close();
+        closeConnection();
+      }
+
+      void submit() {
+        if (isUnlocking.value) return;
+        final password = controller.text;
+        if (password.isEmpty) return;
+        controller.clear();
+        errorMessage.value = '';
+        isUnlocking.value = true;
+        bind.sessionSendUnlockPassword(
+          sessionId: sessionId,
+          password: password,
+        );
+      }
+
+      return CustomAlertDialog(
+        title: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.lock_open_rounded, color: MyTheme.accent),
+            Flexible(
+              child: Text(translate('Unlock Remote Session'))
+                  .paddingOnly(left: 10),
+            ),
+          ],
+        ),
+        content: Obx(() {
+          if (!isUnlocking.value && errorMessage.value.isNotEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (focusNode.canRequestFocus) {
+                focusNode.requestFocus();
+              }
+            });
+          }
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (username.isNotEmpty)
+                Text(
+                  '${translate('Username')}: $username',
+                  style: const TextStyle(fontWeight: FontWeight.w500),
+                ).paddingOnly(bottom: 12),
+              TextField(
+                controller: controller,
+                focusNode: focusNode,
+                obscureText: true,
+                autofocus: true,
+                enableSuggestions: false,
+                autocorrect: false,
+                enabled: !isUnlocking.value,
+                textInputAction: TextInputAction.done,
+                onSubmitted: (_) => submit(),
+                decoration: InputDecoration(
+                  labelText: translate('Password'),
+                ),
+              ).workaroundFreezeLinuxMint(),
+              if (isUnlocking.value)
+                const LinearProgressIndicator().paddingOnly(top: 12),
+              if (errorMessage.value.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 10),
+                  child: Text(
+                    translate(errorMessage.value),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                      fontSize: 13,
+                    ),
+                  ),
+                ),
+            ],
+          );
+        }),
+        actions: [
+          dialogButton(
+            'Cancel',
+            icon: const Icon(Icons.close_rounded),
+            onPressed: cancel,
+            isOutline: true,
+          ),
+          Obx(
+            () => dialogButton(
+              'Unlock',
+              icon: const Icon(Icons.lock_open_rounded),
+              onPressed: isUnlocking.value ? null : submit,
+            ),
+          ),
+        ],
+        onSubmit: submit,
+        onCancel: cancel,
+      );
+    },
+  );
+}
+
 void addPeersToAbDialog(
   List<Peer> peers,
 ) async {

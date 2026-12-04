@@ -3377,3 +3377,607 @@ pub fn has_gnome_shortcuts_inhibitor_permission() -> bool {
         }
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct WaylandLockInfo {
+    pub session_id: String,
+    pub session_path: String,
+    pub username: String,
+}
+
+async fn uncached_dbus_proxy<'a>(
+    conn: &'a zbus::Connection,
+    dest: &'a str,
+    path: &'a str,
+    iface: &'a str,
+) -> ResultType<zbus::Proxy<'a>> {
+    let builder: zbus::ProxyBuilder<'a, zbus::Proxy<'a>> = zbus::ProxyBuilder::new_bare(conn);
+    let proxy = builder
+        .destination(dest)?
+        .path(path)?
+        .interface(iface)?
+        .cache_properties(zbus::CacheProperties::No)
+        .build()
+        .await?;
+    Ok(proxy)
+}
+
+pub async fn detect_locked_wayland_session() -> Option<WaylandLockInfo> {
+    use zbus::zvariant::OwnedObjectPath;
+
+    let mut active_wayland_session: Option<WaylandLockInfo> = None;
+
+    match zbus::Connection::system().await {
+        Ok(sys_conn) => {
+            if let Ok(manager_proxy) = uncached_dbus_proxy(
+                &sys_conn,
+                "org.freedesktop.login1",
+                "/org/freedesktop/login1",
+                "org.freedesktop.login1.Manager",
+            )
+            .await
+            {
+                let sessions_res: Result<
+                    Vec<(String, u32, String, String, OwnedObjectPath)>,
+                    zbus::Error,
+                > = manager_proxy.call("ListSessions", &()).await;
+                if let Ok(mut sessions) = sessions_res {
+                    // Prefer seat0 sessions before non-seat0 sessions.
+                    sessions.sort_by_key(|(_, _, _, seat, _)| if seat == "seat0" { 0 } else { 1 });
+                    for (sid, _uid, user, _seat, path) in sessions {
+                        if is_gdm_user(&user) {
+                            continue;
+                        }
+                        let Ok(sess_proxy) = uncached_dbus_proxy(
+                            &sys_conn,
+                            "org.freedesktop.login1",
+                            path.as_str(),
+                            "org.freedesktop.login1.Session",
+                        )
+                        .await
+                        else {
+                            continue;
+                        };
+                        let active = sess_proxy
+                            .get_property::<bool>("Active")
+                            .await
+                            .unwrap_or(false);
+                        if !active {
+                            continue;
+                        }
+                        let sess_type = sess_proxy
+                            .get_property::<String>("Type")
+                            .await
+                            .unwrap_or_default()
+                            .to_lowercase();
+                        if sess_type != DISPLAY_SERVER_WAYLAND {
+                            continue;
+                        }
+                        let locked_hint = sess_proxy
+                            .get_property::<bool>("LockedHint")
+                            .await
+                            .unwrap_or(false);
+                        let info = WaylandLockInfo {
+                            session_id: sid,
+                            session_path: path.as_str().to_owned(),
+                            username: user,
+                        };
+                        if locked_hint {
+                            return Some(info);
+                        }
+                        if active_wayland_session.is_none() {
+                            active_wayland_session = Some(info);
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            log::debug!("Failed to connect to system D-Bus for logind lock check: {err}");
+        }
+    }
+
+    // Fallback: query org.freedesktop.ScreenSaver.GetActive() on the session D-Bus.
+    if is_screensaver_active_dbus().await {
+        if let Some(info) = active_wayland_session {
+            return Some(info);
+        }
+        let username = get_active_username();
+        if !username.is_empty() && !is_gdm_user(&username) {
+            return Some(WaylandLockInfo {
+                session_id: String::new(),
+                session_path: String::new(),
+                username,
+            });
+        }
+    }
+
+    None
+}
+
+async fn is_screensaver_active_dbus() -> bool {
+    let Ok(sess_conn) = zbus::Connection::session().await else {
+        return false;
+    };
+    for path in ["/org/freedesktop/ScreenSaver", "/ScreenSaver"] {
+        let Ok(proxy) = uncached_dbus_proxy(
+            &sess_conn,
+            "org.freedesktop.ScreenSaver",
+            path,
+            "org.freedesktop.ScreenSaver",
+        )
+        .await
+        else {
+            continue;
+        };
+        if let Ok(active) = proxy.call::<_, _, bool>("GetActive", &()).await {
+            return active;
+        }
+    }
+    false
+}
+
+pub fn verify_pam_password(username: &str, password: &mut String) -> ResultType<bool> {
+    use std::ffi::CString;
+    use zeroize::{Zeroize, Zeroizing};
+
+    let mut pw_bytes = Zeroizing::new(password.as_bytes().to_vec());
+    password.zeroize();
+
+    let username_trimmed = username.trim();
+    if username_trimmed.is_empty() || username_trimmed.contains('\0') {
+        return Ok(false);
+    }
+    if pw_bytes.is_empty() || pw_bytes.contains(&0) {
+        return Ok(false);
+    }
+    pw_bytes.push(0);
+
+    let c_user = CString::new(username_trimmed)?;
+
+    let mut services: Vec<&str> = Vec::with_capacity(2);
+    if Path::new("/etc/pam.d/login").exists() {
+        services.push("login");
+    }
+    if Path::new("/etc/pam.d/system-auth").exists() {
+        services.push("system-auth");
+    }
+    if services.is_empty() {
+        services.push("login");
+        services.push("system-auth");
+    }
+
+    let mut last_err: Option<hbb_common::anyhow::Error> = None;
+    for service in services {
+        let c_service = CString::new(service)?;
+        match pam_authenticate_with_service(&c_service, &c_user, &pw_bytes) {
+            Ok(authenticated) => return Ok(authenticated),
+            Err(PamCallError::ServiceUnavailable(msg)) => {
+                last_err = Some(anyhow!(msg));
+                continue;
+            }
+            Err(PamCallError::Fatal(msg)) => return Err(anyhow!(msg)),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("PAM authentication unavailable")))
+}
+
+enum PamCallError {
+    ServiceUnavailable(String),
+    Fatal(String),
+}
+
+#[repr(C)]
+struct PamHandle {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct PamMessage {
+    msg_style: c_int,
+    msg: *const c_char,
+}
+
+#[repr(C)]
+struct PamResponse {
+    resp: *mut c_char,
+    resp_retcode: c_int,
+}
+
+#[repr(C)]
+struct PamConv {
+    conv: unsafe extern "C" fn(
+        num_msg: c_int,
+        msg: *mut *const PamMessage,
+        resp: *mut *mut PamResponse,
+        appdata_ptr: *mut c_void,
+    ) -> c_int,
+    appdata_ptr: *mut c_void,
+}
+
+#[link(name = "pam")]
+extern "C" {
+    fn pam_start(
+        service_name: *const c_char,
+        user: *const c_char,
+        pam_conversation: *const PamConv,
+        pamh: *mut *mut PamHandle,
+    ) -> c_int;
+    fn pam_end(pamh: *mut PamHandle, pam_status: c_int) -> c_int;
+    fn pam_authenticate(pamh: *mut PamHandle, flags: c_int) -> c_int;
+    fn pam_acct_mgmt(pamh: *mut PamHandle, flags: c_int) -> c_int;
+}
+
+const PAM_SUCCESS: c_int = 0;
+const PAM_OPEN_ERR: c_int = 1;
+const PAM_SYMBOL_ERR: c_int = 2;
+const PAM_SERVICE_ERR: c_int = 3;
+const PAM_BUF_ERR: c_int = 5;
+const PAM_CONV_ERR: c_int = 19;
+const PAM_PROMPT_ECHO_OFF: c_int = 1;
+const PAM_ERROR_MSG: c_int = 3;
+const PAM_TEXT_INFO: c_int = 4;
+
+unsafe extern "C" fn pam_conv_callback(
+    num_msg: c_int,
+    msg: *mut *const PamMessage,
+    resp: *mut *mut PamResponse,
+    appdata_ptr: *mut c_void,
+) -> c_int {
+    if num_msg <= 0 || msg.is_null() || resp.is_null() || appdata_ptr.is_null() {
+        return PAM_CONV_ERR;
+    }
+    let pw_nul_terminated = &*(appdata_ptr as *const Vec<u8>);
+    let count = num_msg as usize;
+    let resp_arr = hbb_common::libc::calloc(count, std::mem::size_of::<PamResponse>()) as *mut PamResponse;
+    if resp_arr.is_null() {
+        return PAM_BUF_ERR;
+    }
+    for i in 0..count {
+        let m_ptr = *msg.add(i);
+        if m_ptr.is_null() {
+            free_pam_responses(resp_arr, i);
+            return PAM_CONV_ERR;
+        }
+        let style = (*m_ptr).msg_style;
+        match style {
+            PAM_PROMPT_ECHO_OFF => {
+                let len = pw_nul_terminated.len();
+                let buf = hbb_common::libc::malloc(len) as *mut u8;
+                if buf.is_null() {
+                    free_pam_responses(resp_arr, i);
+                    return PAM_BUF_ERR;
+                }
+                std::ptr::copy_nonoverlapping(pw_nul_terminated.as_ptr(), buf, len);
+                (*resp_arr.add(i)).resp = buf as *mut c_char;
+                (*resp_arr.add(i)).resp_retcode = 0;
+            }
+            PAM_ERROR_MSG | PAM_TEXT_INFO => {}
+            _ => {
+                free_pam_responses(resp_arr, i);
+                return PAM_CONV_ERR;
+            }
+        }
+    }
+    *resp = resp_arr;
+    PAM_SUCCESS
+}
+
+unsafe fn free_pam_responses(resp_arr: *mut PamResponse, count: usize) {
+    for i in 0..count {
+        let ptr = (*resp_arr.add(i)).resp;
+        if !ptr.is_null() {
+            let len = hbb_common::libc::strlen(ptr);
+            std::ptr::write_bytes(ptr as *mut u8, 0, len);
+            hbb_common::libc::free(ptr as *mut c_void);
+        }
+    }
+    hbb_common::libc::free(resp_arr as *mut c_void);
+}
+
+fn pam_authenticate_with_service(
+    service: &std::ffi::CStr,
+    user: &std::ffi::CStr,
+    pw_nul_terminated: &Vec<u8>,
+) -> Result<bool, PamCallError> {
+    let mut pamh: *mut PamHandle = std::ptr::null_mut();
+    let conv = PamConv {
+        conv: pam_conv_callback,
+        appdata_ptr: pw_nul_terminated as *const Vec<u8> as *mut c_void,
+    };
+
+    let rc = unsafe { pam_start(service.as_ptr(), user.as_ptr(), &conv, &mut pamh) };
+    if rc != PAM_SUCCESS || pamh.is_null() {
+        if !pamh.is_null() {
+            unsafe { pam_end(pamh, rc) };
+        }
+        return Err(PamCallError::ServiceUnavailable(format!(
+            "pam_start failed with code {rc}"
+        )));
+    }
+
+    let auth_rc = unsafe { pam_authenticate(pamh, 0) };
+    let final_rc = if auth_rc == PAM_SUCCESS && unsafe { hbb_common::libc::geteuid() } == 0 {
+        unsafe { pam_acct_mgmt(pamh, 0) }
+    } else {
+        auth_rc
+    };
+    unsafe { pam_end(pamh, final_rc) };
+
+    if auth_rc == PAM_OPEN_ERR || auth_rc == PAM_SYMBOL_ERR || auth_rc == PAM_SERVICE_ERR {
+        return Err(PamCallError::ServiceUnavailable(format!(
+            "pam_authenticate service error {auth_rc}"
+        )));
+    }
+
+    if final_rc == PAM_SUCCESS {
+        Ok(true)
+    } else {
+        log::info!("PAM authentication rejected (code={final_rc})");
+        Ok(false)
+    }
+}
+
+pub async fn unlock_wayland_session(session_id: &str, session_path: &str) -> ResultType<()> {
+    let sys_conn = zbus::Connection::system().await?;
+
+    let mut unlocked = false;
+    let mut last_err: Option<zbus::Error> = None;
+
+    if !session_path.is_empty() {
+        let sess_proxy = uncached_dbus_proxy(
+            &sys_conn,
+            "org.freedesktop.login1",
+            session_path,
+            "org.freedesktop.login1.Session",
+        )
+        .await?;
+        match sess_proxy.call::<_, _, ()>("Unlock", &()).await {
+            Ok(()) => unlocked = true,
+            Err(err) => {
+                log::warn!("logind Session.Unlock({session_path}) failed: {err}");
+                last_err = Some(err);
+            }
+        }
+    }
+
+    if !unlocked {
+        let manager_proxy = uncached_dbus_proxy(
+            &sys_conn,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        )
+        .await?;
+        if !session_id.is_empty() {
+            match manager_proxy
+                .call::<_, _, ()>("UnlockSession", &(session_id,))
+                .await
+            {
+                Ok(()) => unlocked = true,
+                Err(err) => {
+                    log::warn!("logind Manager.UnlockSession({session_id}) failed: {err}");
+                    last_err = Some(err);
+                }
+            }
+        }
+        if !unlocked {
+            match manager_proxy.call::<_, _, ()>("UnlockSessions", &()).await {
+                Ok(()) => unlocked = true,
+                Err(err) => {
+                    log::warn!("logind Manager.UnlockSessions() failed: {err}");
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if !unlocked {
+        if let Some(err) = last_err {
+            bail!("Failed to unlock session via systemd-logind: {err}");
+        }
+        bail!("Failed to unlock session via systemd-logind");
+    }
+
+    // Poll LockedHint every 100ms (up to 3 seconds) until LockedHint == false.
+    if !session_path.is_empty() {
+        let sess_proxy = uncached_dbus_proxy(
+            &sys_conn,
+            "org.freedesktop.login1",
+            session_path,
+            "org.freedesktop.login1.Session",
+        )
+        .await?;
+        for _ in 0..30 {
+            match sess_proxy.get_property::<bool>("LockedHint").await {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(err) => {
+                    log::debug!("LockedHint poll error: {err}");
+                    break;
+                }
+            }
+            hbb_common::tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        // Fallback when only ScreenSaver reported locked without a logind session path.
+        for _ in 0..30 {
+            if !is_screensaver_active_dbus().await {
+                break;
+            }
+            hbb_common::tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn verify_and_unlock_wayland_session_direct(
+    session_id: String,
+    session_path: String,
+    username: String,
+    mut password: String,
+) -> Result<bool, String> {
+    use zeroize::Zeroize;
+
+    let auth_res = hbb_common::tokio::task::spawn_blocking(move || {
+        let res = verify_pam_password(&username, &mut password);
+        password.zeroize();
+        res
+    })
+    .await;
+
+    let authenticated = match auth_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(err)) => {
+            log::error!("PAM verification error: {err}");
+            return Err("Authentication failed".to_owned());
+        }
+        Err(err) => {
+            log::error!("PAM verification task error: {err}");
+            return Err("Authentication failed".to_owned());
+        }
+    };
+
+    if !authenticated {
+        return Ok(false);
+    }
+
+    if let Err(err) = unlock_wayland_session(&session_id, &session_path).await {
+        log::error!("Session unlock failed after PAM success: {err}");
+        return Err(format!("Failed to unlock session: {err}"));
+    }
+
+    Ok(true)
+}
+
+pub async fn verify_and_unlock_wayland_session(
+    session_id: String,
+    session_path: String,
+    username: String,
+    mut password: String,
+) -> Result<bool, String> {
+    use zeroize::Zeroize;
+
+    if unsafe { hbb_common::libc::geteuid() } != 0 {
+        if let Ok(mut ipc_conn) = crate::ipc::connect_root_service(3000).await {
+            let mut req_pw = std::mem::take(&mut password);
+            let send_res = ipc_conn
+                .send(&crate::ipc::Data::UnlockWaylandSession {
+                    session_id: session_id.clone(),
+                    session_path: session_path.clone(),
+                    username: username.clone(),
+                    password: std::mem::take(&mut req_pw),
+                })
+                .await;
+            req_pw.zeroize();
+            if send_res.is_ok() {
+                match ipc_conn.next_timeout(5000).await {
+                    Ok(Some(crate::ipc::Data::UnlockWaylandSessionResult(res))) => {
+                        return res;
+                    }
+                    Ok(other) => {
+                        log::warn!("Unexpected IPC response for UnlockWaylandSession: {:?}", other.is_some());
+                    }
+                    Err(err) => {
+                        log::warn!("IPC error waiting for UnlockWaylandSessionResult: {err}");
+                    }
+                }
+            }
+        }
+    }
+
+    let res = verify_and_unlock_wayland_session_direct(
+        session_id,
+        session_path,
+        username,
+        password,
+    )
+    .await;
+    res
+}
+
+#[cfg(test)]
+mod wayland_unlock_tests {
+    use super::*;
+    use base::message_proto::{
+        message, misc, Message, Misc, UnlockScreenRequest, UnlockScreenResponse, UnlockScreenResult,
+    };
+    use hbb_common::protobuf::Message as _;
+
+    #[test]
+    fn test_verify_pam_password_zeroizes_and_rejects_invalid_inputs() {
+        let mut pw = String::from("secret_test_password");
+        let res = verify_pam_password("", &mut pw).unwrap();
+        assert!(!res);
+        assert!(pw.is_empty() || pw.bytes().all(|b| b == 0));
+
+        let mut pw_nul = String::from("abc\0def");
+        let res_nul = verify_pam_password("nobody", &mut pw_nul).unwrap();
+        assert!(!res_nul);
+        assert!(pw_nul.is_empty() || pw_nul.bytes().all(|b| b == 0));
+
+        let mut pw_empty = String::new();
+        let res_empty = verify_pam_password("nobody", &mut pw_empty).unwrap();
+        assert!(!res_empty);
+    }
+
+    #[test]
+    fn test_unlock_screen_proto_roundtrip() {
+        let mut req_misc = Misc::new();
+        req_misc.set_unlock_screen_request(UnlockScreenRequest {
+            username: "kombajn".to_owned(),
+            ..Default::default()
+        });
+        let mut msg = Message::new();
+        msg.set_misc(req_misc);
+        let bytes = msg.write_to_bytes().unwrap();
+        let decoded = Message::parse_from_bytes(&bytes).unwrap();
+        match decoded.union {
+            Some(message::Union::Misc(m)) => match m.union {
+                Some(misc::Union::UnlockScreenRequest(r)) => assert_eq!(r.username, "kombajn"),
+                _ => panic!("expected UnlockScreenRequest"),
+            },
+            _ => panic!("expected Misc"),
+        }
+
+        let mut resp_misc = Misc::new();
+        resp_misc.set_unlock_screen_response(UnlockScreenResponse {
+            password: "pw".to_owned(),
+            ..Default::default()
+        });
+        let mut msg2 = Message::new();
+        msg2.set_misc(resp_misc);
+        let bytes2 = msg2.write_to_bytes().unwrap();
+        let decoded2 = Message::parse_from_bytes(&bytes2).unwrap();
+        match decoded2.union {
+            Some(message::Union::Misc(m)) => match m.union {
+                Some(misc::Union::UnlockScreenResponse(r)) => assert_eq!(r.password, "pw"),
+                _ => panic!("expected UnlockScreenResponse"),
+            },
+            _ => panic!("expected Misc"),
+        }
+
+        let mut res_misc = Misc::new();
+        res_misc.set_unlock_screen_result(UnlockScreenResult {
+            success: false,
+            error_message: "Authentication failed".to_owned(),
+            ..Default::default()
+        });
+        let mut msg3 = Message::new();
+        msg3.set_misc(res_misc);
+        let bytes3 = msg3.write_to_bytes().unwrap();
+        let decoded3 = Message::parse_from_bytes(&bytes3).unwrap();
+        match decoded3.union {
+            Some(message::Union::Misc(m)) => match m.union {
+                Some(misc::Union::UnlockScreenResult(r)) => {
+                    assert!(!r.success);
+                    assert_eq!(r.error_message, "Authentication failed");
+                }
+                _ => panic!("expected UnlockScreenResult"),
+            },
+            _ => panic!("expected Misc"),
+        }
+    }
+}

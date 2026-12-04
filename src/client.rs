@@ -5068,6 +5068,7 @@ pub enum Data {
     ResetDecoder(Option<usize>),
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
+    UnlockScreenPassword(String),
 }
 
 pub async fn confirm_insecure_connection(

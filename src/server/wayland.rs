@@ -916,6 +916,13 @@ pub(super) fn get_capturer_for_display(
     }
 }
 
+pub(super) async fn check_locked_wayland_session() -> Option<crate::platform::linux::WaylandLockInfo> {
+    if is_x11() {
+        return None;
+    }
+    crate::platform::linux::detect_locked_wayland_session().await
+}
+
 pub fn common_get_error() -> String {
     if DISTRO.name.to_uppercase() == "Ubuntu".to_uppercase() {
         if DISTRO.version_id < "21".to_owned() {

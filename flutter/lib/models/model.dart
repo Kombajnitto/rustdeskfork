@@ -134,6 +134,9 @@ class FfiModel with ChangeNotifier {
   RxBool waitForFirstImage = true.obs;
   bool isRefreshing = false;
 
+  final RxBool isUnlockingScreen = false.obs;
+  final RxString unlockScreenError = ''.obs;
+
   Timer? timerScreenshot;
 
   Rect? get rect => _rect;
@@ -262,6 +265,8 @@ class FfiModel with ChangeNotifier {
     clearPermissions();
     waitForImageTimer?.cancel();
     timerScreenshot?.cancel();
+    isUnlockingScreen.value = false;
+    unlockScreenError.value = '';
   }
 
   setConnectionType(
@@ -404,6 +409,10 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.setShowElevation(show);
       } else if (name == 'cancel_msgbox') {
         cancelMsgBox(evt, sessionId);
+      } else if (name == 'unlock_screen_request') {
+        handleUnlockScreenRequest(evt, sessionId);
+      } else if (name == 'unlock_screen_result') {
+        handleUnlockScreenResult(evt, sessionId);
       } else if (name == 'switch_back') {
         final peer_id = evt['peer_id'].toString();
         await bind.sessionSwitchSides(sessionId: sessionId);
@@ -869,6 +878,36 @@ class FfiModel with ChangeNotifier {
     final dialogManager = parent.target!.dialogManager;
     final tag = '$sessionId-${evt['tag']}';
     dialogManager.dismissByTag(tag);
+  }
+
+  handleUnlockScreenRequest(Map<String, dynamic> evt, SessionID sessionId) {
+    if (parent.target == null) return;
+    final dialogManager = parent.target!.dialogManager;
+    final username = (evt['username'] ?? '').toString();
+    isUnlockingScreen.value = false;
+    unlockScreenError.value = '';
+    showUnlockScreenDialog(
+      sessionId,
+      dialogManager,
+      username,
+      isUnlocking: isUnlockingScreen,
+      errorMessage: unlockScreenError,
+    );
+  }
+
+  handleUnlockScreenResult(Map<String, dynamic> evt, SessionID sessionId) {
+    if (parent.target == null) return;
+    final dialogManager = parent.target!.dialogManager;
+    final success = evt['success'] == 'true' || evt['success'] == true;
+    final errorMessage = (evt['error_message'] ?? '').toString();
+    isUnlockingScreen.value = false;
+    if (success) {
+      unlockScreenError.value = '';
+      dialogManager.dismissByTag('$sessionId-unlock-screen');
+    } else {
+      unlockScreenError.value =
+          errorMessage.isNotEmpty ? errorMessage : 'Authentication failed';
+    }
   }
 
   handleMultipleWindowsSession(

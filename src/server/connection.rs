@@ -471,6 +471,16 @@ pub struct Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
+    #[cfg(target_os = "linux")]
+    wayland_unlock_state: Option<WaylandUnlockState>,
+}
+
+#[cfg(target_os = "linux")]
+struct WaylandUnlockState {
+    lock_info: crate::platform::linux::WaylandLockInfo,
+    attempts: u8,
+    res: LoginResponse,
+    pi: PeerInfo,
 }
 
 impl ConnInner {
@@ -668,6 +678,8 @@ impl Connection {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal_user_token: None,
             terminal_generic_service: None,
+            #[cfg(target_os = "linux")]
+            wayland_unlock_state: None,
             conn_audit_primary_auth: ConnAuditPrimaryAuth::None,
             conn_audit_two_factor: ConnAuditTwoFactor::None,
         };
@@ -2144,7 +2156,7 @@ impl Connection {
         })
         .into();
 
-        let mut sub_service = false;
+        let sub_service = false;
         #[allow(unused_mut)]
         let mut wait_session_id_confirm = false;
         #[cfg(windows)]
@@ -2199,59 +2211,38 @@ impl Connection {
             self.last_supported_encoding = Some(supported_encoding.clone());
             log::info!("peer info supported_encoding: {:?}", supported_encoding);
             pi.encoding = Some(supported_encoding).into();
-            let select_screen_msg = super::display_service::is_inited_msg();
 
-            try_activate_screen();
-
-            let displays_on_login = match select_screen_msg {
-                Some(msg_out) => {
-                    super::display_service::update_get_sync_displays_on_login_with_msg(
-                        self.send(msg_out),
-                    )
-                    .await
-                }
-                None => super::display_service::update_get_sync_displays_on_login().await,
-            };
-            match displays_on_login {
-                Err(err) => {
-                    res.set_error(format!("{}", err));
-                }
-                Ok((displays, primary_display_idx)) => {
-                    // For compatibility with old versions, we need to send the displays to the peer.
-                    // But the displays may be updated later, before creating the video capturer.
-                    #[cfg(target_os = "macos")]
-                    {
-                        self.retina.set_displays(&displays);
-                    }
-                    // A separate primary lookup here could race with display hot-plug.
-                    self.display_idx = primary_display_idx;
-                    pi.displays = displays;
-                    pi.current_display = self.display_idx as _;
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    {
-                        pi.resolutions = Some(SupportedResolutions {
-                            resolutions: pi
-                                .displays
-                                .get(self.display_idx)
-                                .map(|d| crate::platform::resolutions(&d.name))
-                                .unwrap_or(vec![]),
-                            ..Default::default()
-                        })
-                        .into();
-                    }
-                    res.set_peer_info(pi);
-                    sub_service = true;
-
-                    #[cfg(target_os = "linux")]
-                    {
-                        // use rdp_input when uinput is not available in wayland. Ex: flatpak
-                        if input_service::wayland_use_rdp_input() {
-                            let _ = setup_rdp_input().await;
-                        }
-                    }
+            #[cfg(target_os = "linux")]
+            if !crate::platform::linux::is_x11()
+                && !crate::platform::linux::is_login_screen_wayland()
+            {
+                if let Some(lock_info) = super::wayland::check_locked_wayland_session().await {
+                    log::info!(
+                        "Wayland session {} for user '{}' is locked; requesting remote unlock before portal init",
+                        lock_info.session_id,
+                        lock_info.username
+                    );
+                    let mut misc = Misc::new();
+                    misc.set_unlock_screen_request(UnlockScreenRequest {
+                        username: lock_info.username.clone(),
+                        ..Default::default()
+                    });
+                    let mut msg_out = Message::new();
+                    msg_out.set_misc(misc);
+                    self.send(msg_out).await;
+                    self.wayland_unlock_state = Some(WaylandUnlockState {
+                        lock_info,
+                        attempts: 0,
+                        res,
+                        pi,
+                    });
+                    return true;
                 }
             }
-            self.on_remote_authorized();
+
+            return self
+                .finish_remote_login(res, pi, wait_session_id_confirm)
+                .await;
         }
         if !self.enroll_trusted_device(&mut res).await {
             return false;
@@ -2298,6 +2289,79 @@ impl Connection {
             if !wait_session_id_confirm {
                 self.try_sub_monitor_services();
             }
+        }
+        true
+    }
+
+    async fn finish_remote_login(
+        &mut self,
+        mut res: LoginResponse,
+        mut pi: PeerInfo,
+        wait_session_id_confirm: bool,
+    ) -> bool {
+        let mut sub_service = false;
+        let select_screen_msg = super::display_service::is_inited_msg();
+
+        try_activate_screen();
+
+        let displays_on_login = match select_screen_msg {
+            Some(msg_out) => {
+                super::display_service::update_get_sync_displays_on_login_with_msg(
+                    self.send(msg_out),
+                )
+                .await
+            }
+            None => super::display_service::update_get_sync_displays_on_login().await,
+        };
+        match displays_on_login {
+            Err(err) => {
+                res.set_error(format!("{}", err));
+            }
+            Ok((displays, primary_display_idx)) => {
+                // For compatibility with old versions, we need to send the displays to the peer.
+                // But the displays may be updated later, before creating the video capturer.
+                #[cfg(target_os = "macos")]
+                {
+                    self.retina.set_displays(&displays);
+                }
+                // A separate primary lookup here could race with display hot-plug.
+                self.display_idx = primary_display_idx;
+                pi.displays = displays;
+                pi.current_display = self.display_idx as _;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                {
+                    pi.resolutions = Some(SupportedResolutions {
+                        resolutions: pi
+                            .displays
+                            .get(self.display_idx)
+                            .map(|d| crate::platform::resolutions(&d.name))
+                            .unwrap_or(vec![]),
+                        ..Default::default()
+                    })
+                    .into();
+                }
+                res.set_peer_info(pi);
+                sub_service = true;
+
+                #[cfg(target_os = "linux")]
+                {
+                    // use rdp_input when uinput is not available in wayland. Ex: flatpak
+                    if input_service::wayland_use_rdp_input() {
+                        let _ = setup_rdp_input().await;
+                    }
+                }
+            }
+        }
+        self.on_remote_authorized();
+        if !self.enroll_trusted_device(&mut res).await {
+            return false;
+        }
+        let mut msg_out = Message::new();
+        msg_out.set_login_response(res);
+        self.send(msg_out).await;
+        self.update_scoped_login_options().await;
+        if sub_service && !wait_session_id_confirm {
+            self.try_sub_monitor_services();
         }
         true
     }
@@ -3258,6 +3322,20 @@ impl Connection {
             if self.port_forward_socket.is_some() {
                 return true;
             }
+            #[cfg(target_os = "linux")]
+            if self.wayland_unlock_state.is_some() {
+                let is_unlock_or_test_delay = matches!(
+                    msg.union.as_ref(),
+                    Some(message::Union::TestDelay(_))
+                ) || matches!(
+                    msg.union.as_ref(),
+                    Some(message::Union::Misc(misc))
+                        if matches!(misc.union.as_ref(), Some(misc::Union::UnlockScreenResponse(_)))
+                );
+                if !is_unlock_or_test_delay {
+                    return true;
+                }
+            }
             match msg.union {
                 #[allow(unused_mut)]
                 Some(message::Union::MouseEvent(mut me)) => {
@@ -4154,6 +4232,75 @@ impl Connection {
                         {
                             if let Some(msg) = input_service::cursor_data_message(id) {
                                 self.send((*msg).clone()).await;
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    Some(misc::Union::UnlockScreenResponse(mut resp)) => {
+                        use zeroize::Zeroize;
+                        let mut password = std::mem::take(&mut resp.password);
+                        if !self.is_remote() {
+                            password.zeroize();
+                            return true;
+                        }
+                        let Some(mut state) = self.wayland_unlock_state.take() else {
+                            password.zeroize();
+                            return true;
+                        };
+                        let res = crate::platform::linux::verify_and_unlock_wayland_session(
+                            state.lock_info.session_id.clone(),
+                            state.lock_info.session_path.clone(),
+                            state.lock_info.username.clone(),
+                            std::mem::take(&mut password),
+                        )
+                        .await;
+                        password.zeroize();
+
+                        match res {
+                            Ok(true) => {
+                                let mut misc = Misc::new();
+                                misc.set_unlock_screen_result(UnlockScreenResult {
+                                    success: true,
+                                    error_message: String::new(),
+                                    ..Default::default()
+                                });
+                                let mut msg_out = Message::new();
+                                msg_out.set_misc(misc);
+                                self.send(msg_out).await;
+                                return self
+                                    .finish_remote_login(state.res, state.pi, false)
+                                    .await;
+                            }
+                            Ok(false) | Err(_) => {
+                                let err_msg = match res {
+                                    Err(msg) => msg,
+                                    _ => "Authentication failed".to_owned(),
+                                };
+                                state.attempts = state.attempts.saturating_add(1);
+                                const MAX_UNLOCK_ATTEMPTS: u8 = 5;
+                                let too_many = state.attempts >= MAX_UNLOCK_ATTEMPTS;
+                                let mut misc = Misc::new();
+                                misc.set_unlock_screen_result(UnlockScreenResult {
+                                    success: false,
+                                    error_message: if too_many {
+                                        "Too many failed unlock attempts".to_owned()
+                                    } else {
+                                        err_msg
+                                    },
+                                    ..Default::default()
+                                });
+                                let mut msg_out = Message::new();
+                                msg_out.set_misc(misc);
+                                self.send(msg_out).await;
+                                if too_many {
+                                    self.send_close_reason_no_retry(
+                                        "Authentication failed: too many unlock attempts",
+                                    )
+                                    .await;
+                                    self.on_close("wayland unlock failed", true).await;
+                                    return false;
+                                }
+                                self.wayland_unlock_state = Some(state);
                             }
                         }
                     }

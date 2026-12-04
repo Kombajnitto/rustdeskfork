@@ -1342,6 +1342,24 @@ impl<T: InvokeUiSession> Remote<T> {
                 allow_err!(peer.send(&msg).await);
                 self.elevation_requested = true;
             }
+            Data::UnlockScreenPassword(mut password) => {
+                use zeroize::Zeroize;
+                let mut misc = Misc::new();
+                misc.set_unlock_screen_response(UnlockScreenResponse {
+                    password: std::mem::take(&mut password),
+                    ..Default::default()
+                });
+                password.zeroize();
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                let send_res = peer.send(&msg).await;
+                if let Some(message::Union::Misc(ref mut m)) = msg.union {
+                    if let Some(misc::Union::UnlockScreenResponse(ref mut r)) = m.union {
+                        r.password.zeroize();
+                    }
+                }
+                allow_err!(send_res);
+            }
             Data::NewVoiceCall => {
                 let msg = new_voice_call_request(true);
                 // Save the voice call request timestamp for the further validation.
@@ -2473,6 +2491,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
+                    }
+                    Some(misc::Union::UnlockScreenRequest(req)) => {
+                        self.handler.unlock_screen_request(&req.username);
+                    }
+                    Some(misc::Union::UnlockScreenResult(res)) => {
+                        self.handler
+                            .unlock_screen_result(res.success, &res.error_message);
                     }
                     _ => {}
                 },

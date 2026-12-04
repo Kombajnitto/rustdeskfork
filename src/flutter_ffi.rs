@@ -988,6 +988,12 @@ pub fn session_send_selected_session_id(session_id: SessionID, sid: String) {
     }
 }
 
+pub fn session_send_unlock_password(session_id: SessionID, password: String) {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.send_unlock_password(password);
+    }
+}
+
 pub fn main_get_sound_inputs() -> Vec<String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     return get_sound_inputs();

@@ -537,6 +537,15 @@ pub enum Data {
     /// explicit Disconnect button keeps sending `Close` and kicking for good.
     #[cfg(target_os = "linux")]
     CmWindowClosed,
+    #[cfg(target_os = "linux")]
+    UnlockWaylandSession {
+        session_id: String,
+        session_path: String,
+        username: String,
+        password: String,
+    },
+    #[cfg(target_os = "linux")]
+    UnlockWaylandSessionResult(Result<bool, String>),
     // --- DRM/KMS capture (opt-in `drm` feature) over the `_drm` service-scoped channel ---
     // All of the following are `cfg(all(linux, drm))`, so the drm-off IPC wire is byte-identical
     // to upstream. `_drm` protocol: the client sends `DrmHello`, the service `DrmDisplayList`, the
@@ -1401,6 +1410,29 @@ async fn handle(data: Data, stream: &mut Connection) {
                     .send(&Data::FileTransferEnabledState(Some(enabled)))
                     .await
             );
+        }
+        #[cfg(target_os = "linux")]
+        Data::UnlockWaylandSession {
+            session_id,
+            session_path,
+            username,
+            mut password,
+        } => {
+            use zeroize::Zeroize;
+            let res = if unsafe { hbb_common::libc::geteuid() } == 0 {
+                crate::platform::linux::verify_and_unlock_wayland_session_direct(
+                    session_id,
+                    session_path,
+                    username,
+                    std::mem::take(&mut password),
+                )
+                .await
+            } else {
+                password.zeroize();
+                Err("Root privileges required to unlock session".to_owned())
+            };
+            password.zeroize();
+            allow_err!(stream.send(&Data::UnlockWaylandSessionResult(res)).await);
         }
         _ => {}
     };

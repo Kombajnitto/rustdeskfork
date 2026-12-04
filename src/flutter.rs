@@ -1024,6 +1024,21 @@ impl InvokeUiSession for FlutterHandler {
         self.push_event("cancel_msgbox", &[("tag", tag)], &[]);
     }
 
+    fn unlock_screen_request(&self, username: &str) {
+        self.push_event("unlock_screen_request", &[("username", username)], &[]);
+    }
+
+    fn unlock_screen_result(&self, success: bool, error_message: &str) {
+        self.push_event(
+            "unlock_screen_result",
+            &[
+                ("success", if success { "true" } else { "false" }),
+                ("error_message", error_message),
+            ],
+            &[],
+        );
+    }
+
     fn new_message(&self, msg: String) {
         self.push_event("chat_client_mode", &[("text", &msg)], &[]);
     }

@@ -1626,6 +1626,10 @@ impl<T: InvokeUiSession> Session<T> {
         self.send(Data::CloseVoiceCall);
     }
 
+    pub fn send_unlock_password(&self, password: String) {
+        self.send(Data::UnlockScreenPassword(password));
+    }
+
     pub fn send_selected_session_id(&self, sid: String) {
         if let Ok(sid) = sid.parse::<u32>() {
             self.lc.write().unwrap().selected_windows_session_id = Some(sid);
@@ -1767,6 +1771,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn printer_request(&self, id: i32, path: String);
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
+    fn unlock_screen_request(&self, _username: &str) {}
+    fn unlock_screen_result(&self, _success: bool, _error_message: &str) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {

@@ -786,6 +786,13 @@ class RustdeskImpl {
         () => js.context.callMethod('setByName', ['selected_sid', sid]));
   }
 
+  Future<void> sessionSendUnlockPassword(
+      {required UuidValue sessionId,
+      required String password,
+      dynamic hint}) {
+    throw UnimplementedError("sessionSendUnlockPassword");
+  }
+
   Future<List<String>> mainGetSoundInputs({dynamic hint}) {
     throw UnimplementedError("mainGetSoundInputs");
   }
