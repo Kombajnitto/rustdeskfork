@@ -1077,6 +1077,11 @@ pub fn check_software_update() {
     }
 }
 
+pub(crate) const FORK_GITHUB_OWNER: &str = "Kombajnitto";
+pub(crate) const FORK_GITHUB_REPO: &str = "rustdeskfork";
+const FORK_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/Kombajnitto/rustdeskfork/releases/latest";
+
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
     let url = url::Url::parse(update_url)?;
     if url.scheme() != "https" || url.host_str() != Some("github.com") {
@@ -1107,8 +1112,8 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
     };
     let segments = segments.collect::<Vec<_>>();
     let release_id = match segments.as_slice() {
-        ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
-        ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        [FORK_GITHUB_OWNER, FORK_GITHUB_REPO, "releases", "tag", release_id] => *release_id,
+        [FORK_GITHUB_OWNER, FORK_GITHUB_REPO, "releases", "tag", release_id, ""] => *release_id,
         _ => bail!(
             "Update URL is not a RustDesk release tag URL: {}",
             update_url
@@ -1138,7 +1143,10 @@ pub(crate) fn url_has_explicit_port(raw_url: &str) -> bool {
 }
 
 pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<String> {
-    let display_version = release_id.strip_prefix('v').unwrap_or(release_id);
+    let display_version = release_id
+        .strip_prefix("wayland-unlock-")
+        .unwrap_or(release_id);
+    let display_version = display_version.strip_prefix('v').unwrap_or(display_version);
     let segments = display_version.split('.').collect::<Vec<_>>();
     if segments.len() != 3
         || segments.iter().any(|segment| {
@@ -1161,8 +1169,12 @@ fn clear_software_update_url() {
 }
 
 fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
-    let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
-    let response_url = resp.url;
+    let resp: Value = serde_json::from_slice(&bytes)?;
+    let response_url = resp
+        .get("html_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing html_url in GitHub release response"))?
+        .to_owned();
     let release_id = release_id_from_update_url(&response_url)?;
     let latest_release_version = display_version_from_release_id(&release_id)?;
 
@@ -1184,25 +1196,35 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 }
 
 // No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// Because the url is always `FORK_LATEST_RELEASE_API_URL`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
-        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
+    let url = FORK_LATEST_RELEASE_API_URL;
     let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(&url, &proxy_conf);
+    let tls_url = get_url_for_tls(url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
     let is_tls_not_cached = tls_type.is_none();
     let tls_type = tls_type.unwrap_or(TlsType::Rustls);
     let client = create_http_client_async(tls_type, false);
-    let latest_release_response: ResultType<_> = match client.post(&url).json(&request).send().await
+    let latest_release_response: ResultType<_> = match client
+        .get(url)
+        .header("User-Agent", "rustdesk")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
     {
         Ok(resp) => Ok((tls_type, resp)),
         Err(err) => {
             if is_tls_not_cached && err.is_request() {
                 let tls_type = TlsType::NativeTls;
                 let client = create_http_client_async(tls_type, false);
-                match client.post(&url).json(&request).send().await {
+                match client
+                    .get(url)
+                    .header("User-Agent", "rustdesk")
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .await
+                {
                     Ok(resp) => Ok((tls_type, resp)),
                     Err(err) => Err(err.into()),
                 }
@@ -3148,10 +3170,14 @@ mod tests {
 
     #[test]
     fn parses_stable_rustdesk_release_url() {
-        let update_url = "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6";
+        let update_url = "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6";
 
         assert_eq!(release_id_from_update_url(update_url).unwrap(), "v1.4.6");
         assert_eq!(display_version_from_release_id("v1.4.6").unwrap(), "1.4.6");
+        assert_eq!(
+            display_version_from_release_id("wayland-unlock-v1.5.3").unwrap(),
+            "1.5.3"
+        );
         assert_eq!(
             release_id_from_update_url(&format!("{update_url}/")).unwrap(),
             "v1.4.6"
@@ -3161,19 +3187,20 @@ mod tests {
     #[test]
     fn rejects_untrusted_release_urls_and_unstable_versions() {
         for update_url in [
-            "http://github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:8443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://user@github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://example.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com/other/rustdesk/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/other/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/rustdesk/releases/download/v1.4.6/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6?x=1",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6#asset",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6/extra",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1%2F4%2F6",
-            "https://github.com/rustdesk/rustdesk/releases/tag/%2e%2e",
+            "http://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com:8443/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com:443/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://user@github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://example.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
+            "https://github.com/other/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com/Kombajnitto/other/releases/tag/v1.4.6",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/download/v1.4.6/rustdesk.exe",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6?x=1",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6#asset",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6/extra",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1%2F4%2F6",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/%2e%2e",
         ] {
             assert!(release_id_from_update_url(update_url).is_err());
         }
