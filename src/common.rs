@@ -1039,6 +1039,7 @@ pub fn check_relay_uuid(uuid: &str) -> ResultType<()> {
 }
 
 pub const POSTFIX_SERVICE: &'static str = "_service";
+pub const POSTFIX_MCP: &str = "_mcp";
 
 #[inline]
 pub fn is_control_key(evt: &KeyEvent, key: &ControlKey) -> bool {
@@ -1076,6 +1077,11 @@ pub fn check_software_update() {
     }
 }
 
+pub(crate) const FORK_GITHUB_OWNER: &str = "Kombajnitto";
+pub(crate) const FORK_GITHUB_REPO: &str = "rustdeskfork";
+const FORK_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/Kombajnitto/rustdeskfork/releases/latest";
+
 pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
     let url = url::Url::parse(update_url)?;
     if url.scheme() != "https" || url.host_str() != Some("github.com") {
@@ -1106,8 +1112,8 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
     };
     let segments = segments.collect::<Vec<_>>();
     let release_id = match segments.as_slice() {
-        ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
-        ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        [FORK_GITHUB_OWNER, FORK_GITHUB_REPO, "releases", "tag", release_id] => *release_id,
+        [FORK_GITHUB_OWNER, FORK_GITHUB_REPO, "releases", "tag", release_id, ""] => *release_id,
         _ => bail!(
             "Update URL is not a RustDesk release tag URL: {}",
             update_url
@@ -1137,7 +1143,10 @@ pub(crate) fn url_has_explicit_port(raw_url: &str) -> bool {
 }
 
 pub(crate) fn display_version_from_release_id(release_id: &str) -> ResultType<String> {
-    let display_version = release_id.strip_prefix('v').unwrap_or(release_id);
+    let display_version = release_id
+        .strip_prefix("wayland-unlock-")
+        .unwrap_or(release_id);
+    let display_version = display_version.strip_prefix('v').unwrap_or(display_version);
     let segments = display_version.split('.').collect::<Vec<_>>();
     if segments.len() != 3
         || segments.iter().any(|segment| {
@@ -1160,8 +1169,12 @@ fn clear_software_update_url() {
 }
 
 fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
-    let resp: hbb_common::VersionCheckResponse = serde_json::from_slice(&bytes)?;
-    let response_url = resp.url;
+    let resp: Value = serde_json::from_slice(&bytes)?;
+    let response_url = resp
+        .get("html_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("Missing html_url in GitHub release response"))?
+        .to_owned();
     let release_id = release_id_from_update_url(&response_url)?;
     let latest_release_version = display_version_from_release_id(&release_id)?;
 
@@ -1183,25 +1196,35 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 }
 
 // No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
+// Because the url is always `FORK_LATEST_RELEASE_API_URL`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
-        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
+    let url = FORK_LATEST_RELEASE_API_URL;
     let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(&url, &proxy_conf);
+    let tls_url = get_url_for_tls(url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
     let is_tls_not_cached = tls_type.is_none();
     let tls_type = tls_type.unwrap_or(TlsType::Rustls);
     let client = create_http_client_async(tls_type, false);
-    let latest_release_response: ResultType<_> = match client.post(&url).json(&request).send().await
+    let latest_release_response: ResultType<_> = match client
+        .get(url)
+        .header("User-Agent", "rustdesk")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
     {
         Ok(resp) => Ok((tls_type, resp)),
         Err(err) => {
             if is_tls_not_cached && err.is_request() {
                 let tls_type = TlsType::NativeTls;
                 let client = create_http_client_async(tls_type, false);
-                match client.post(&url).json(&request).send().await {
+                match client
+                    .get(url)
+                    .header("User-Agent", "rustdesk")
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .await
+                {
                     Ok(resp) => Ok((tls_type, resp)),
                     Err(err) => Err(err.into()),
                 }
@@ -1424,19 +1447,17 @@ fn is_tcp_proxy_api_target(url: &str) -> bool {
     should_use_tcp_proxy_for_api_url(url, &ui_get_api_server())
 }
 
-#[inline]
-fn should_throttle_log(url: &str) -> bool {
-    url::Url::parse(url)
-        .map(|parsed| parsed.path().ends_with("/api/heartbeat"))
-        .unwrap_or(false)
-}
-
 macro_rules! api_log {
     ($level:ident, $url:expr, $interval:expr, $($arg:tt)+) => {{
-        if should_throttle_log($url) {
-            hbb_common::throttled_log!($interval, $level, $($arg)+);
-        } else {
-            log::$level!($($arg)+);
+        // Each macro expansion has its own throttle, so heartbeats and OIDC polls log independently.
+        match url::Url::parse($url) {
+            Ok(url) if url.path().ends_with("/api/heartbeat") => {
+                hbb_common::throttled_log!($interval, $level, $($arg)+);
+            }
+            Ok(url) if url.path().ends_with("/api/oidc/auth-query") => {
+                hbb_common::throttled_log!($interval, $level, $($arg)+);
+            }
+            _ => log::$level!($($arg)+),
         }
     }};
 }
@@ -1460,13 +1481,27 @@ fn tcp_proxy_log_target(url: &str) -> String {
         .unwrap_or_else(|| "<invalid-url>".to_owned())
 }
 
+fn api_error_for_log(url: &str, detail: impl std::fmt::Display) -> String {
+    // Polling URLs carry the login code, and proxy errors can echo credentials.
+    // When the initial POST hits reqwest's redirect limit, the error includes the
+    // last visited URL. Its query string may contain a login ticket.
+    // https://docs.rs/reqwest/0.12.28/src/reqwest/redirect.rs.html#332
+    if url::Url::parse(url).is_ok_and(|url| {
+        url.path().ends_with("/api/oidc/auth") || url.path().ends_with("/api/oidc/auth-query")
+    }) {
+        "OIDC error details omitted".to_owned()
+    } else {
+        detail.to_string()
+    }
+}
+
 #[inline]
 fn get_tcp_proxy_addr() -> String {
     check_port(Config::get_rendezvous_server(), RENDEZVOUS_PORT)
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
-/// Connects with `connect_tcp` + `secure_tcp`, sends `HttpProxyRequest`,
+/// Connects with `connect_tcp` + `secure_tcp_required`, sends `HttpProxyRequest`,
 /// receives `HttpProxyResponse`.
 ///
 /// The entire operation (connect + handshake + send + receive) is wrapped in
@@ -1504,7 +1539,7 @@ async fn tcp_proxy_request(
     timeout(overall_timeout, async {
         let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        secure_tcp_required(&mut conn, &key).await?;
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -1663,7 +1698,7 @@ where
             http_result
                 .as_ref()
                 .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| api_error_for_log(url, e)),
         );
         match tcp_fn.await {
             Ok(resp) => return Ok(resp),
@@ -1672,8 +1707,8 @@ where
                     warn,
                     url,
                     API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
+                    "TCP proxy fallback also failed: {}",
+                    api_error_for_log(url, format_args!("{tcp_err:?}"))
                 );
             }
         }
@@ -1813,8 +1848,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -1831,8 +1866,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again with native-tls",
-                            e
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -1925,9 +1960,12 @@ async fn get_http_response_async(
             Err(e) => {
                 if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
                     if danger_accept_invalid_cert.is_none() {
-                        log::warn!(
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         get_http_response_async(
                             url,
@@ -1941,7 +1979,13 @@ async fn get_http_response_async(
                         )
                         .await
                     } else {
-                        log::warn!("HTTP request failed: {:?}, try again with native-tls", e);
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
+                        );
                         get_http_response_async(
                             url,
                             tls_url,
@@ -2385,10 +2429,6 @@ pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
     secure_tcp_impl(conn, key, true).await
 }
 
-async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, false).await
-}
-
 /// Like [`secure_tcp`], but returns only once the server's key exchange has actually encrypted
 /// the stream; a server that answers with anything else, or with nothing, is an error, so the
 /// caller can withhold what it was about to send instead of sending it in the clear.
@@ -2398,7 +2438,8 @@ pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()>
     if use_ws() {
         return Ok(());
     }
-    if key_exchange(conn, key, true).await? {
+    // The API proxy opens a new connection for every heartbeat.
+    if key_exchange(conn, key, false).await? {
         Ok(())
     } else {
         bail!("the rendezvous server did not complete the key exchange");
@@ -2859,7 +2900,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
                         && (ip.segments()[0] & 0xe000) == 0x2000
                     {
                         // only use the first one, on mac, the first one is the stable
-                        // one, the last one is the temporary one. The middle ones are deperecated.
+                        // one, the last one is the temporary one. The middle ones are deprecated.
                         *PUBLIC_IPV6_ADDR.lock().unwrap() =
                             Some((SocketAddr::from((ip, 0)), Instant::now()));
                         log::debug!("Found public IPv6 address locally: {}", ip);
@@ -3129,10 +3170,14 @@ mod tests {
 
     #[test]
     fn parses_stable_rustdesk_release_url() {
-        let update_url = "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6";
+        let update_url = "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6";
 
         assert_eq!(release_id_from_update_url(update_url).unwrap(), "v1.4.6");
         assert_eq!(display_version_from_release_id("v1.4.6").unwrap(), "1.4.6");
+        assert_eq!(
+            display_version_from_release_id("wayland-unlock-v1.5.3").unwrap(),
+            "1.5.3"
+        );
         assert_eq!(
             release_id_from_update_url(&format!("{update_url}/")).unwrap(),
             "v1.4.6"
@@ -3142,19 +3187,20 @@ mod tests {
     #[test]
     fn rejects_untrusted_release_urls_and_unstable_versions() {
         for update_url in [
-            "http://github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:8443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://user@github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://example.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com/other/rustdesk/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/other/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/rustdesk/releases/download/v1.4.6/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6?x=1",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6#asset",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6/extra",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1%2F4%2F6",
-            "https://github.com/rustdesk/rustdesk/releases/tag/%2e%2e",
+            "http://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com:8443/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com:443/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://user@github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://example.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
+            "https://github.com/other/rustdeskfork/releases/tag/v1.4.6",
+            "https://github.com/Kombajnitto/other/releases/tag/v1.4.6",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/download/v1.4.6/rustdesk.exe",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6?x=1",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6#asset",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1.4.6/extra",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/v1%2F4%2F6",
+            "https://github.com/Kombajnitto/rustdeskfork/releases/tag/%2e%2e",
         ] {
             assert!(release_id_from_update_url(update_url).is_err());
         }
@@ -3288,6 +3334,21 @@ mod tests {
         assert_eq!(
             get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
             "http://[2001:db8::1]:21114"
+        );
+    }
+
+    #[test]
+    fn oidc_retry_logs_omit_error_details() {
+        let auth_url = "https://example.test/tenant/api/oidc/auth";
+        let redirect_error = "too many redirects for https://idp.test/login?ticket=sample-ticket";
+        assert!(!api_error_for_log(auth_url, redirect_error).contains("sample-ticket"));
+
+        let detail = "failed to poll https://example.test/?code=sample-code";
+        let url = "https://example.test/tenant/api/oidc/auth-query?id=sample-id";
+        assert!(!api_error_for_log(url, detail).contains("sample-code"));
+        assert_eq!(
+            api_error_for_log("https://example.test/api/version", detail),
+            detail
         );
     }
 
@@ -3439,6 +3500,16 @@ mod tests {
         let mut conn = connect(&host).await;
         secure_tcp(&mut conn, &key).await.unwrap();
         assert!(!conn.is_secured());
+
+        let host = rendezvous_stub(serve).await;
+        let server = &config::EXE_RENDEZVOUS_SERVER;
+        let previous = std::mem::replace(&mut *server.write().unwrap(), host);
+        let result = tcp_proxy_request("GET", "https://example.com/api/test", &[], vec![]).await;
+        *server.write().unwrap() = previous;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("did not complete the key exchange"));
     }
 
     #[tokio::test]
